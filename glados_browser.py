@@ -21,6 +21,7 @@
 import os
 import sys
 import json
+import re
 import time
 import datetime
 
@@ -257,7 +258,8 @@ def main():
             for idx, cookies in enumerate(accounts, 1):
                 label = f"账号{idx}"
                 item = {"index": idx, "label": label, "status": "unknown",
-                        "points": 0, "days": None, "total": None, "exchange": ""}
+                        "points": 0, "days": None, "total": None,
+                        "exchange": "", "message": ""}
                 ctx = None
                 try:
                     ctx = browser.new_context()
@@ -271,6 +273,7 @@ def main():
 
                     code = resp.get("code")
                     message = str(resp.get("message") or "")
+                    item["message"] = message
                     earned = resp.get("points")
                     if isinstance(earned, (int, float)):
                         item["points"] = int(earned)
@@ -344,10 +347,22 @@ def main():
 
     lines = []
     for r in results:
+        # 本次签到所得：优先取接口的 points 字段，缺失时从 message（Checkin! Got N points）兜底解析
+        earned = int(r.get("points") or 0)
+        if r["status"] == "success" and not earned:
+            m = re.search(r"(?:got|获得)\s*\+?\s*(\d+)",
+                          str(r.get("message") or ""), re.IGNORECASE)
+            if m:
+                earned = int(m.group(1))
+                r["points"] = earned
+        status_text = status_map[r["status"]]
+        if r["status"] == "success" and earned > 0:
+            status_text = f"签到成功 +{earned}"
+
         lines.append("")
         lines.append(f"👤 账号: {r['label']}")
         lines.append(f"🌐 域名: {DOMAIN}")
-        lines.append(f"📝 状态: {emoji_map[r['status']]} {status_map[r['status']]}")
+        lines.append(f"📝 状态: {emoji_map[r['status']]} {status_text}")
         if r["days"] is not None:
             lines.append(f"📅 剩余: {r['days']}天")
         if r["total"] is not None:
