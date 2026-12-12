@@ -259,7 +259,7 @@ def main():
                 label = f"账号{idx}"
                 item = {"index": idx, "label": label, "status": "unknown",
                         "points": 0, "days": None, "total": None,
-                        "exchange": "", "message": ""}
+                        "exchange": "", "message": "", "breakdown": None}
                 ctx = None
                 try:
                     ctx = browser.new_context()
@@ -274,6 +274,11 @@ def main():
                     code = resp.get("code")
                     message = str(resp.get("message") or "")
                     item["message"] = message
+                    # 服务端下发的逐项构成（Base / 套餐 / 连续 / 光缆 / 幸运 / 站点 / 出口IP）
+                    bd = resp.get("breakdown")
+                    if isinstance(bd, dict) and bd:
+                        item["breakdown"] = bd
+                        log(f"[{label}] 积分明细: {json.dumps(bd, ensure_ascii=False)}")
                     earned = resp.get("points")
                     if isinstance(earned, (int, float)):
                         item["points"] = int(earned)
@@ -367,6 +372,10 @@ def main():
             lines.append(f"📅 剩余: {r['days']}天")
         if r["total"] is not None:
             lines.append(f"💰 积分: {r['total']}")
+        bd = r.get("breakdown")
+        if isinstance(bd, dict) and bd and all(isinstance(v, (int, float)) for v in bd.values()):
+            parts = " ".join(f"{k}{v:+g}" for k, v in bd.items())
+            lines.append(f"🧮 明细: {parts}")
         if r["exchange"]:
             lines.append(f"🎁 兑换: {r['exchange']}")
         if r.get("note"):
