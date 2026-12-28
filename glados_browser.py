@@ -22,6 +22,7 @@ import os
 import sys
 import json
 import re
+import signal
 import time
 import datetime
 
@@ -117,8 +118,43 @@ def do_exchange(page, plan):
         return {"code": -1, "message": str(e)[:80]}
 
 
-def punch(page, label):
-    """打开签到页 → 等 Turnstile → 点签到 → 返回结果字典"""
+HIDE_BACKDROP_JS = """() => {
+    // GLaDOS 对「24 小时未更新订阅配置」的账号会弹配置提醒框，它的 .ui-dialog-backdrop
+    // 遮罩会挡住签到区域并导致 Turnstile 加载失败。这里只用 CSS 隐藏遮罩，不改任何服务端状态。
+    if (!document.getElementById('hide-backdrop')) {
+        const s = document.createElement('style');
+        s.id = 'hide-backdrop';
+        s.textContent = '.ui-dialog-backdrop{display:none!important}';
+        (document.head || document.documentElement).appendChild(s);
+    }
+    document.querySelectorAll('.ui-dialog-backdrop').forEach(e => e.remove());
+}"""
+
+
+def _token_of(page):
+    try:
+        return page.evaluate(
+            "() => (document.querySelector('[name=\"cf-turnstile-response\"]')||{}).value || ''") or ""
+    except Exception:
+        return ""
+
+
+def _buttons(page):
+    try:
+        return page.evaluate("""() => [...document.querySelectorAll('button')]
+            .map(b => ({t: (b.innerText||'').trim(), d: b.disabled}))""") or []
+    except Exception:
+        return []
+
+
+def punch(page, label, max_rounds=5):
+    """打开签到页 → 过 Turnstile → 点签到 → 返回 (接口响应, 是否点到按钮, 是否拿到令牌)
+
+    2026-12-28 起 GLaDOS 的签到页有三处变化，这里全部处理：
+      1. 页面对 24h 未更新订阅的账号弹「Please Update Your Configuration File」遮罩（CSS 隐藏）
+      2. Turnstile 从 invisible 自动通过变成交互式复选框（需要点一下）
+      3. 交互式验证有概率直接变 Retry / failed to load，重新加载页面多试几轮即可通过
+    """
     captured = {}
 
     def on_response(resp):
@@ -131,14 +167,16 @@ def punch(page, label):
     page.on("response", on_response)
 
     token = ""
-    for attempt in range(1, 3):
-        if attempt > 1:
-            warn(f"[{label}] Turnstile 未就绪，重新加载页面（第 {attempt} 次）")
-            try:
-                page.reload(wait_until="domcontentloaded", timeout=90000)
-            except Exception:
-                pass
-            page.wait_for_timeout(2000)
+
+    def hide_modal():
+        try:
+            page.evaluate(HIDE_BACKDROP_JS)
+        except Exception:
+            pass
+
+    for rnd in range(1, max_rounds + 1):
+        if rnd > 1:
+            warn(f"[{label}] Turnstile 未通过，重新加载页面重试（第 {rnd}/{max_rounds} 轮）")
 
         try:
             page.goto(f"https://{DOMAIN}/console/checkin",
@@ -146,32 +184,68 @@ def punch(page, label):
         except Exception as e:
             warn(f"[{label}] 页面加载异常: {str(e)[:60]}")
 
-        # 等 Turnstile 令牌（Camoufox 通常自动通过，无需点击）
-        for _ in range(30):
-            page.wait_for_timeout(2000)
-            try:
-                token = page.evaluate(
-                    "() => (document.querySelector('[name=\"cf-turnstile-response\"]')||{}).value || ''")
-            except Exception:
-                token = ""
+        page.wait_for_timeout(3500)
+        hide_modal()
+        page.wait_for_timeout(2500)
+        hide_modal()
+
+        # 先看会不会自动出令牌（invisible 模式）
+        for _ in range(8):
+            token = _token_of(page)
             if token:
                 break
+            page.wait_for_timeout(2000)
+
         if token:
             break
+
+        # 没有自动出令牌：如果是交互式复选框，点它
+        btns = _buttons(page)
+        has_retry = any((b["t"] or "").lower() == "retry" for b in btns)
+        has_verify = any("verification required" in (b["t"] or "").lower() for b in btns)
+
+        if has_verify and not has_retry:
+            try:
+                box = page.get_by_role("button", name="Verification required").first.bounding_box(timeout=4000)
+                if box:
+                    # 复选框在「Verification required」按钮上方偏左（按 2560x1265 截图换算的相对偏移）
+                    cx = box["x"] + box["width"] / 2 - 134
+                    cy = box["y"] - 54
+                    page.mouse.move(cx - 150, cy - 70, steps=10)
+                    page.wait_for_timeout(350)
+                    page.mouse.move(cx, cy, steps=18)
+                    page.wait_for_timeout(550)
+                    page.mouse.click(cx, cy)
+                    log(f"[{label}] 已点击 Turnstile 复选框")
+            except Exception as e:
+                warn(f"[{label}] 点击复选框失败: {str(e)[:70]}")
+
+            # 等结果（成功出令牌，或失败出 Retry）
+            for _ in range(10):
+                page.wait_for_timeout(2000)
+                token = _token_of(page)
+                if token:
+                    break
+                if any((b["t"] or "").lower() == "retry" for b in _buttons(page)):
+                    break
+
+        if token:
+            break
+
+        # 失败或没反应：下一轮重新加载页面（godo 在循环顶部）
+        page.wait_for_timeout(1500)
 
     if token:
         log(f"[{label}] Turnstile 已通过（令牌 {len(token)} 字符）")
     else:
-        warn(f"[{label}] 未取得 Turnstile 令牌，仍尝试提交")
+        warn(f"[{label}] 未取得 Turnstile 令牌（重试 {max_rounds} 轮后仍失败）")
 
     page.wait_for_timeout(1200)
 
     # 找签到按钮：可点、文案含 check/punch，且不是兑换/其他按钮
     clicked = False
     try:
-        buttons = page.evaluate("""() => [...document.querySelectorAll('button')]
-            .map((b, i) => ({i, t: (b.innerText||'').trim(), d: b.disabled}))""")
-        for b in buttons:
+        for b in _buttons(page):
             t = (b["t"] or "").lower()
             if b["d"]:
                 continue
@@ -183,8 +257,22 @@ def punch(page, label):
     except Exception as e:
         warn(f"[{label}] 点击签到按钮失败: {str(e)[:80]}")
 
+    already_checked = False
     if not clicked:
-        warn(f"[{label}] 未找到可点击的签到按钮（可能今日已签）")
+        # 今日已签时页面按钮是禁用的 "Checkin! Got N Points" / "Checked in" / "Done for today"，
+        # 此时 Turnstile 往往压根不显示、也拿不到令牌，不能因此误判为“验证失败”。
+        try:
+            texts = [(b["t"] or "").lower() for b in _buttons(page)]
+            already_checked = any(
+                ("got" in t and "point" in t) or "checked in" in t or "done for today" in t
+                for t in texts
+            )
+        except Exception:
+            pass
+        if already_checked:
+            log(f"[{label}] 页面显示今日已签到")
+        else:
+            warn(f"[{label}] 未找到可点击的签到按钮")
 
     # 等签到接口返回
     for _ in range(10):
@@ -193,7 +281,7 @@ def punch(page, label):
             break
 
     time.sleep(0.5)
-    return captured, clicked
+    return captured, clicked, bool(token), already_checked
 
 
 def send_wecom(title, lines):
@@ -218,6 +306,19 @@ def send_wecom(title, lines):
 
 
 def main():
+    # 硬超时保护：Camoufox/Playwright 偶发卡死（曾出现进程挂住十几天不退出的情况），
+    # 超时后强制清理浏览器子进程并退出，避免僵尸进程堆积拖垮后续运行。
+    def _watchdog(signum, frame):
+        err("运行超过 10 分钟，强制退出并清理浏览器子进程")
+        os.system("pkill -9 -f camoufox-bin >/dev/null 2>&1; pkill -9 -f playwright/driver >/dev/null 2>&1")
+        os._exit(1)
+
+    try:
+        signal.signal(signal.SIGALRM, _watchdog)
+        signal.alarm(600)
+    except Exception:
+        pass
+
     log(f"GLaDOS 签到（Camoufox 浏览器通道）启动 · 域名 {DOMAIN}")
 
     accounts = parse_accounts(COOKIE_RAW)
@@ -266,7 +367,7 @@ def main():
                     ctx.add_cookies(cookies)
                     page = ctx.new_page()
 
-                    resp, clicked = punch(page, label)
+                    resp, clicked, has_token, already_checked = punch(page, label)
                     metrics = read_page_metrics(page)
                     item["days"] = metrics.get("days")
                     item["total"] = metrics.get("points")
@@ -295,14 +396,20 @@ def main():
                         item["note"] = message[:60]
                         log(f"[{label}] 签到失败(code={code}): {message}")
                     else:
-                        # 没抓到接口响应：用按钮态兜底
-                        if not clicked:
-                            item["status"] = "repeat"
-                            log(f"[{label}] 今日已签到（按钮不可点）")
-                        else:
+                        # 没抓到接口响应：用令牌 + 按钮态兜底
+                        if clicked:
                             item["status"] = "failure"
                             item["note"] = "未捕获签到响应"
                             warn(f"[{label}] 未捕获签到接口响应")
+                        elif has_token or already_checked:
+                            # 有令牌但按钮不可点 / 页面已显示“今日已签到” → 确实已签
+                            item["status"] = "repeat"
+                            log(f"[{label}] 今日已签到（按钮不可点）")
+                        else:
+                            # 没有令牌又没点到按钮 → 是验证失败，绝不能报成“已签到”
+                            item["status"] = "failure"
+                            item["note"] = "Turnstile 未通过，签到未提交"
+                            warn(f"[{label}] Turnstile 未通过，签到未提交")
 
                     # 兑换：仅积分足够时执行
                     if EXCHANGE_PLAN in PLAN_POINTS and item["total"] is not None:
