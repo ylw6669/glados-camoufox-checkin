@@ -147,7 +147,7 @@ def _buttons(page):
         return []
 
 
-def punch(page, label, max_rounds=5):
+def punch(page, label, max_rounds=8):
     """打开签到页 → 过 Turnstile → 点签到 → 返回 (接口响应, 是否点到按钮, 是否拿到令牌)
 
     2026-12-28 起 GLaDOS 的签到页有三处变化，这里全部处理：
@@ -167,6 +167,7 @@ def punch(page, label, max_rounds=5):
     page.on("response", on_response)
 
     token = ""
+    already_checked = False
 
     def hide_modal():
         try:
@@ -188,6 +189,16 @@ def punch(page, label, max_rounds=5):
         hide_modal()
         page.wait_for_timeout(2500)
         hide_modal()
+
+        # 今日已签：按钮显示为禁用的 "Checkin! Got N Points" / "Checked in" / "Done for today"，
+        # 此时页面可能压根不显示 Turnstile，直接结束，不用再空转 8 轮。
+        try:
+            texts = [(b["t"] or "").lower() for b in _buttons(page)]
+            if any(("got" in t and "point" in t) or "checked in" in t or "done for today" in t for t in texts):
+                already_checked = True
+                break
+        except Exception:
+            pass
 
         # 先看会不会自动出令牌（invisible 模式）
         for _ in range(8):
@@ -232,8 +243,8 @@ def punch(page, label, max_rounds=5):
         if token:
             break
 
-        # 失败或没反应：下一轮重新加载页面（godo 在循环顶部）
-        page.wait_for_timeout(1500)
+        # 失败或没反应：稍等再重新加载页面，避免短时间内高频冲击验证接口
+        page.wait_for_timeout(4000)
 
     if token:
         log(f"[{label}] Turnstile 已通过（令牌 {len(token)} 字符）")
@@ -257,8 +268,7 @@ def punch(page, label, max_rounds=5):
     except Exception as e:
         warn(f"[{label}] 点击签到按钮失败: {str(e)[:80]}")
 
-    already_checked = False
-    if not clicked:
+    if not clicked and not already_checked:
         # 今日已签时页面按钮是禁用的 "Checkin! Got N Points" / "Checked in" / "Done for today"，
         # 此时 Turnstile 往往压根不显示、也拿不到令牌，不能因此误判为“验证失败”。
         try:
@@ -315,7 +325,7 @@ def main():
 
     try:
         signal.signal(signal.SIGALRM, _watchdog)
-        signal.alarm(600)
+        signal.alarm(900)
     except Exception:
         pass
 
@@ -443,6 +453,9 @@ def main():
                     except Exception:
                         pass
                 results.append(item)
+                # 账号之间稍作停顿：同一 IP 连续做两次 Turnstile 验证容易被加严
+                if idx < len(accounts):
+                    time.sleep(12)
     except Exception as e:
         err(f"浏览器启动失败: {e}")
         send_wecom("❌ GLaDOS 签到失败", [f"浏览器启动失败: {str(e)[:120]}"])
